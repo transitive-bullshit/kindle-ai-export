@@ -8,6 +8,7 @@ import { expect, test } from 'vitest'
 import {
   footerPage,
   frontMatterLabel,
+  printedPageAt,
   readNavigation
 } from './playwright-utils'
 import { extractTar, normalizeAuthors } from './utils'
@@ -39,6 +40,17 @@ test('books without page labels use locations', () => {
   const nav = readNavigation({ locations, navigationUnit: [] })!
   expect(nav.mode).toBe('location')
   expect(footerPage(['Location 4 of 5'], nav.map, true)).toBe(4)
+})
+
+test('printedPageAt', () => {
+  const map = readNavigation({ locations, navigationUnit: [] })!.map
+  const printed = readNavigation({
+    locations,
+    navigationUnit: [unit(10, '1'), unit(30, '2')]
+  })!.map
+  expect([1, 2, 3, 4, 5].map((n) => printedPageAt(n, map, printed))).toEqual([
+    1, 1, 1, 2, 2
+  ])
 })
 
 test('normalizeAuthors keeps every author', () => {

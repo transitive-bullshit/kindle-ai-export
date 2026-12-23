@@ -30,6 +30,7 @@ import {
   footerPage,
   frontMatterLabel,
   parseTocItems,
+  printedPageAt,
   readNavigation
 } from './playwright-utils'
 import {
@@ -138,15 +139,18 @@ async function main() {
     let fallbackMap: AmazonRenderLocationMap | undefined
     let pendingToc: AmazonRenderToc | undefined
     let mapFields = 'no location map received'
+    /** Returns true if it could only go to the printed page near a location. */
     async function goToPage(pageNumber: number, restoring = false) {
       const unit = locationMode ? 'location' : 'page'
+      let byPage = false
       const items = page.locator(
         'ion-item:visible, [role="menuitem"]:visible, ion-popover button:visible, ion-popover ion-button:visible, [role="listitem"]:visible'
       )
-      const label = locationMode
+      const pageLabel = /go\s*to\s+(?:a\s+)?page/i
+      let label = locationMode
         ? /go\s*to\s+(?:a\s+)?(?:location|loc\b)/i
-        : /go\s*to\s+(?:a\s+)?page/i
-      const exact = items.filter({ hasText: label }).first()
+        : pageLabel
+      let exact = items.filter({ hasText: label }).first()
       const generic = items.filter({ hasText: /^\s*go\s*to[.…\s]*$/i }).first()
       const dialog = page.locator(
         'ion-modal:visible, [role="dialog"]:visible, ion-alert:visible'
@@ -170,6 +174,18 @@ async function main() {
           .map((x) => x.trim())
           .filter(Boolean)
           .slice(0, 15)
+        // Some books show locations on the cover but only offer 'Go to Page'
+        const pageEntry = items.filter({ hasText: pageLabel }).first()
+        if (
+          locationMode &&
+          printedMap &&
+          !(await exact.isVisible()) &&
+          (await pageEntry.isVisible())
+        ) {
+          byPage = true
+          label = pageLabel
+          exact = pageEntry
+        }
         const entry = (await exact.isVisible())
           ? exact
           : (await generic.isVisible())
@@ -187,9 +203,16 @@ async function main() {
           await field.getAttribute('placeholder'),
           await field.getAttribute('aria-label')
         ].join(' ')
-        if (locationMode ? /\bpage\b/i.test(hint) : /\blocation\b/i.test(hint))
+        if (
+          locationMode && !byPage
+            ? /\bpage\b/i.test(hint)
+            : /\blocation\b/i.test(hint)
+        )
           throw new Error('Unexpected input: ' + hint)
-        await field.fill(String(pageNumber), { timeout: 3000 })
+        const number = byPage
+          ? printedPageAt(pageNumber, result.locationMap!, printedMap!)
+          : pageNumber
+        await field.fill(String(number), { timeout: 3000 })
         const go = dialog
           .locator('[item-i-d="go-to-modal-go-button"]:visible')
           .first()
@@ -210,8 +233,10 @@ async function main() {
             pageNumber +
             '. Press Enter here when ready.'
         })
+        byPage = false
       }
       await delay(500)
+      return byPage
     }
     let restorePosition: (() => Promise<void>) | undefined
     try {
@@ -494,6 +519,26 @@ async function main() {
         }
       }
 
+      /** Goes to a page or location, or the nearest screen before it. */
+      async function goTo(target: number, restoring = false) {
+        const oldSrc = await image.getAttribute('src')
+        if (!(await goToPage(target, restoring))) return
+        // The cover and front matter come before the first printed page
+        await imageChangedFrom(oldSrc)
+        for (let i = 0; i < 100; i++) {
+          // The footer can lag behind the image
+          await delay(300)
+          const nav = await getPageNav()
+          if (nav.page !== undefined && nav.page <= target) return
+          const src = await image.getAttribute('src')
+          await page
+            .locator('.kr-chevron-container-left')
+            .click({ timeout: 5000 })
+          if (!(await imageChangedFrom(src))) break
+        }
+        throw new Error(`Could not go back to location ${target}`)
+      }
+
       async function ensureFixedHeaderUI() {
         await page.locator('.top-chrome').evaluate((el) => {
           el.style.transition = 'none'
@@ -642,7 +687,7 @@ async function main() {
       const initialPage = initialPageNav.page
       const initialLabel = frontMatterLabel(footerLabels)
       if (initialPage !== undefined) {
-        restorePosition = () => goToPage(initialPage, true)
+        restorePosition = () => goTo(initialPage, true)
       } else if (initialLabel) {
         // 'Go to page' only takes numbers, so walk back from the first one.
         const firstPage = result.locationMap.navigationUnit[0]!.page
@@ -778,7 +823,7 @@ async function main() {
           from
         )
       const oldSrc = await image.getAttribute('src')
-      if (initialPageNav.page !== from) await goToPage(from)
+      if (initialPageNav.page !== from) await goTo(from)
       else console.log('Already at the requested starting position', from)
 
       async function waitForFrame(
@@ -960,7 +1005,7 @@ async function main() {
         )
         // Do not commit an out-of-order screen. Ask Kindle for the missing
         // page and require a fresh image with the exact printed label.
-        await goToPage(target)
+        await goTo(target)
         return waitForFrame(next.src, target, current.page, true)
       }
 

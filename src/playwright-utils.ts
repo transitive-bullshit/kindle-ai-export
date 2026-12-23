@@ -124,6 +124,17 @@ export function footerPage(
   return unit.page
 }
 
+/** The printed page containing a location, or the first one if it's earlier. */
+export function printedPageAt(
+  location: number,
+  map: AmazonRenderLocationMap,
+  printedMap: AmazonRenderLocationMap
+): number {
+  const position = map.locations[location - 1] ?? 0
+  const units = printedMap.navigationUnit
+  return (units.findLast((u) => u.startPosition <= position) ?? units[0]!).page
+}
+
 /** The footer's position in the unnumbered pages, such as `page vii`. */
 export function frontMatterLabel(labels: string[]): string | undefined {
   return labels
