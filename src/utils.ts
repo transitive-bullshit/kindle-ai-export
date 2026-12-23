@@ -1,12 +1,8 @@
 import fs from 'node:fs/promises'
-import { Readable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
 
 import hashObjectImpl from 'hash-object'
-import timeFormat from 'hh-mm-ss'
 import sortKeys from 'sort-keys'
 import { extract } from 'tar'
-import { temporaryDirectory } from 'tempy'
 
 import type { BookMetadata } from './types'
 
@@ -37,14 +33,12 @@ export function getEnv(name: string): string | undefined {
 }
 
 export function normalizeAuthors(rawAuthors: string[]): string[] {
-  if (!rawAuthors?.length) {
-    return []
-  }
+  const authors = (rawAuthors ?? [])
+    .flatMap((rawAuthor) => rawAuthor.split(':'))
+    .filter(Boolean)
 
-  const rawAuthor = rawAuthors[0]!
-
-  return Array.from(new Set(rawAuthor.split(':').filter(Boolean)), (authors) =>
-    authors
+  return Array.from(new Set(authors), (author) =>
+    author
       .split(',')
       .map((elems) => elems.trim())
       .toReversed()
@@ -66,20 +60,6 @@ export function parseJsonpResponse<T = unknown>(body: string): T | undefined {
     return
   }
 }
-const numerals = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 }
-
-export function deromanize(romanNumeral: string): number {
-  const roman = romanNumeral.toUpperCase().split('')
-  let num = 0
-  let val = 0
-
-  while (roman.length) {
-    val = numerals[roman.shift()! as keyof typeof numerals]
-    num += val * (val < numerals[roman[0] as keyof typeof numerals] ? -1 : 1)
-  }
-
-  return num
-}
 
 export async function fileExists(
   filePath: string,
@@ -100,66 +80,12 @@ export function hashObject(obj: Record<string, any>): string {
   })
 }
 
-export type FfmpegProgressEvent = {
-  frames: number
-  currentFps: number
-  currentKbps: number
-  targetSize: number
-  timemark: string
-  percent?: number | undefined
-}
-
-export function ffmpegOnProgress(
-  onProgress: (progress: number, event: FfmpegProgressEvent) => void,
-  durationMs: number
-) {
-  return (event: FfmpegProgressEvent) => {
-    let progress = 0
-
-    try {
-      const timestamp = timeFormat.toMs(event.timemark)
-      progress = timestamp / durationMs
-    } catch {}
-
-    if (
-      Number.isNaN(progress) &&
-      event.percent !== undefined &&
-      !Number.isNaN(event.percent)
-    ) {
-      progress = event.percent / 100
-    }
-
-    if (!Number.isNaN(progress)) {
-      progress = Math.max(0, Math.min(1, progress))
-      onProgress(progress, event)
-    }
-  }
-}
-
-/**
- * Decompress a TAR (optionally .tar.gz/.tgz) Buffer to a fresh temp directory.
- * Returns the absolute path of the temp directory.
- */
-export async function extractTar(
-  buf: Buffer,
-  {
-    strip = 0,
-    cwd = temporaryDirectory()
-  }: { strip?: number; cwd?: string } = {}
-): Promise<string> {
-  const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
-
+/** Decompress a TAR (optionally .tar.gz/.tgz) Buffer into `cwd`. */
+export async function extractTar(buf: Buffer, cwd: string): Promise<void> {
   try {
-    const extractor = extract({
-      cwd,
-      gzip: isGzip,
-      strip
-    })
-
-    await pipeline(Readable.from(buf), extractor)
-    return cwd
+    await extract({ input: buf, cwd })
   } catch (err) {
-    // Clean up the temp dir if extraction fails
+    // Don't leave a partial extraction behind
     await fs.rm(cwd, { recursive: true, force: true }).catch(() => {})
     throw err
   }
