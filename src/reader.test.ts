@@ -5,7 +5,11 @@ import path from 'node:path'
 import { create } from 'tar'
 import { expect, test } from 'vitest'
 
-import { footerPage, readNavigation } from './playwright-utils'
+import {
+  footerPage,
+  frontMatterLabel,
+  readNavigation
+} from './playwright-utils'
 import { extractTar, normalizeAuthors } from './utils'
 
 const unit = (startPosition: number, label: string) =>
@@ -23,6 +27,12 @@ test('page labels skip roman numerals', () => {
   expect(footerPage(['Page ii of 2'], nav.map)).toBeUndefined()
   expect(footerPage(['Location 3 of 5'], nav.map)).toBe(1)
   expect(footerPage(['Page 1 of 2', 'Page 2 of 2'], nav.map)).toBeUndefined()
+})
+
+test('frontMatterLabel', () => {
+  expect(frontMatterLabel(['Page vii of 183'])).toBe('page vii')
+  expect(frontMatterLabel(['Location 3 of 500'])).toBe('location 3')
+  expect(frontMatterLabel(['Page 7 of 183'])).toBeUndefined()
 })
 
 test('books without page labels use locations', () => {

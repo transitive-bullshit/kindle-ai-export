@@ -207,6 +207,7 @@ npx tsx src/transcribe-book-content.ts
 
 - _(This takes a few minutes to run)_
 - This takes each of the page screenshots and runs them through a vLLM (defaulting to `gpt-6-luna`) to extract the raw text content from each page of the book.
+- To use Google's Gemini instead, set `OCR_ENGINE=gemini` and `GEMINI_API_KEY=(your-api-key)`. It has a free tier with low rate limits, so you may need to rerun it a few times.
 - It then stitches these text chunks together, taking into account chapter boundaries.
 - Finished pages are saved to `out/${asin}/transcripts`, so if any page fails you can run it again and only pay for what's missing. Delete that folder to transcribe everything again.
 - The result is stored as JSON to `out/${asin}/content.json`.

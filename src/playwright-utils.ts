@@ -124,6 +124,14 @@ export function footerPage(
   return unit.page
 }
 
+/** The footer's position in the unnumbered pages, such as `page vii`. */
+export function frontMatterLabel(labels: string[]): string | undefined {
+  return labels
+    .join(' ')
+    .match(/\b(?:page\s+[ivxlcdm]+|location\s+\d+)\b/i)?.[0]
+    .toLowerCase()
+}
+
 export function parseTocItems(
   tocItems: TocItem[],
   { totalNumPages }: { totalNumPages: number }

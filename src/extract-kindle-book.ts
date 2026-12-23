@@ -26,7 +26,12 @@ import {
   resumePrefix,
   saveJson
 } from './checkpoint'
-import { footerPage, parseTocItems, readNavigation } from './playwright-utils'
+import {
+  footerPage,
+  frontMatterLabel,
+  parseTocItems,
+  readNavigation
+} from './playwright-utils'
 import {
   assert,
   extractTar,
@@ -85,6 +90,19 @@ async function main() {
 
   // Approximate a 2:3 page after the reader margins and toolbar.
   const viewport = readerViewport(getEnv('KINDLE_VIEWPORT'))
+
+  // Stop Chrome offering to save the Amazon password, which covers the reader
+  const preferencesPath = path.join(userDataDir, 'Default', 'Preferences')
+  const preferences =
+    await tryReadJsonFile<Record<string, unknown>>(preferencesPath)
+  if (preferences?.credentials_enable_service !== false) {
+    await fs.mkdir(path.dirname(preferencesPath), { recursive: true })
+    await saveJson(preferencesPath, {
+      ...preferences,
+      credentials_enable_service: false
+    })
+  }
+
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
     channel: 'chrome',
@@ -94,8 +112,8 @@ async function main() {
       // hide chrome's crash restore popup
       '--hide-crash-restore-bubble',
       // Chrome only honours the last `--disable-features`, so keep these in one:
-      // password autosave popups, passkey popups, and 1GB temp dirs on each run
-      '--disable-features=PasswordAutosave,WebAuthn,MacAppCodeSignClone'
+      // passkey popups, and 1GB temp dirs on each run
+      '--disable-features=WebAuthn,MacAppCodeSignClone'
     ],
     ignoreDefaultArgs: [
       // disable chrome's default automation detection flag
@@ -195,7 +213,7 @@ async function main() {
       }
       await delay(500)
     }
-    let restorePage: number | undefined
+    let restorePosition: (() => Promise<void>) | undefined
     try {
       await page.route('**/*', async (route) => {
         const urlString = route.request().url()
@@ -433,6 +451,17 @@ async function main() {
         await delay(500)
       }
 
+      const image = page.locator(krRendererMainImageSelector)
+      function imageChangedFrom(src: string | null) {
+        return page
+          .locator(`${krRendererMainImageSelector}[src]:not([src="${src}"])`)
+          .waitFor({ state: 'attached', timeout: 10_000 })
+          .then(
+            () => true,
+            () => false
+          )
+      }
+
       let footerLabels: string[] = []
       async function getPageNav() {
         footerLabels = await page
@@ -610,7 +639,29 @@ async function main() {
 
       // Record the initial page navigation so we can reset back to it later
       const initialPageNav = await getPageNav()
-      restorePage = initialPageNav?.page
+      const initialPage = initialPageNav.page
+      const initialLabel = frontMatterLabel(footerLabels)
+      if (initialPage !== undefined) {
+        restorePosition = () => goToPage(initialPage, true)
+      } else if (initialLabel) {
+        // 'Go to page' only takes numbers, so walk back from the first one.
+        const firstPage = result.locationMap.navigationUnit[0]!.page
+        restorePosition = async () => {
+          await goToPage(firstPage, true)
+          for (let i = 0; i < 100; i++) {
+            await getPageNav()
+            if (frontMatterLabel(footerLabels) === initialLabel) return
+            const src = await image.getAttribute('src')
+            await page
+              .locator('.kr-chevron-container-left')
+              .click({ timeout: 5000 })
+            if (!(await imageChangedFrom(src))) break
+            // The footer can lag behind the image
+            await delay(300)
+          }
+          throw new Error(`Could not find ${initialLabel}`)
+        }
+      }
 
       // At this point, we should have recorded all the base book metadata from the
       // initial network requests.
@@ -726,7 +777,6 @@ async function main() {
             : 'verified screenshots. Resuming at page',
           from
         )
-      const image = page.locator(krRendererMainImageSelector)
       const oldSrc = await image.getAttribute('src')
       if (initialPageNav.page !== from) await goToPage(from)
       else console.log('Already at the requested starting position', from)
@@ -999,22 +1049,33 @@ async function main() {
 
         // A printed page may span multiple screens. Only click once per frame.
         const next = page.locator('.kr-chevron-container-right')
-        if (locationMode || frame.page === result.nav.totalNumPages) {
+        const total = result.nav.totalNumPages
+        let hasNext = true
+        if (locationMode || frame.page === total) {
           // The last screen's footer shows its first location, which is often
           // lower than the total, so a missing arrow is what marks the end.
-          const hasNext = await next.waitFor({ timeout: 5000 }).then(
+          hasNext = await next.waitFor({ timeout: 5000 }).then(
             () => next.isEnabled(),
             () => false
           )
-          if (!hasNext) {
-            if (frame.page < end)
-              console.warn(
-                `\nNo next page after ${frame.page} of ${end}. Check that the last saved screen is the end of the book.`
-              )
-            break
-          }
         }
-        await next.click({ timeout: 10_000 })
+        if (hasNext) {
+          // The arrow can also stay on the last screen without doing anything.
+          // One screen holds a few dozen locations at most, so further from the
+          // end than that is a real failure.
+          const maybeLast = total - frame.page <= (locationMode ? 50 : 0)
+          await next.click({ timeout: 10_000 }).catch((err: unknown) => {
+            if (!maybeLast) throw err
+          })
+          hasNext = !maybeLast || (await imageChangedFrom(frame.src))
+        }
+        if (!hasNext) {
+          if (frame.page < end)
+            console.warn(
+              `\nNo next page after ${frame.page} of ${end}. Check that the last saved screen is the end of the book.`
+            )
+          break
+        }
         frame = await advance(frame)
       }
       assert(result.pages.length, 'No screenshots saved. Check the page range.')
@@ -1068,11 +1129,11 @@ async function main() {
       console.log(metadataPath)
     } finally {
       await page.removeAllListeners('response', { behavior: 'wait' })
-      if (restorePage !== undefined && !page.isClosed()) {
+      if (restorePosition && !page.isClosed()) {
         try {
-          await goToPage(restorePage, true)
+          await restorePosition()
         } catch (err) {
-          console.warn('Could not restore page', restorePage, err)
+          console.warn('Could not restore your reading position', err)
         }
       }
     }

@@ -10,11 +10,23 @@ import type { BookMetadata, ContentChunk, TocItem } from './types'
 import { digest, isBlank, saveJson } from './checkpoint'
 import { assert, getEnv, readJsonFile, tryReadJsonFile } from './utils'
 
-const model = 'gpt-6-luna'
+// `reasoning_effort` is as low as each model allows
+const ocrEngines = {
+  openai: { model: 'gpt-6-luna', reasoning_effort: 'none' },
+  gemini: { model: 'gemini-helium', reasoning_effort: 'minimal' }
+}
+type OCREngine = keyof typeof ocrEngines
 
 async function main() {
   const asin = getEnv('ASIN')
   assert(asin, 'ASIN is required')
+
+  const ocrEngine = (getEnv('OCR_ENGINE') as OCREngine) || 'openai'
+  assert(
+    Object.hasOwn(ocrEngines, ocrEngine),
+    `Invalid OCR engine "${ocrEngine}"`
+  )
+  const { model } = ocrEngines[ocrEngine]
 
   const outDir = path.join('out', asin)
   const metadata = await readJsonFile<BookMetadata>(
@@ -38,7 +50,18 @@ async function main() {
   const transcriptsDir = path.join(outDir, 'transcripts')
   await fs.mkdir(transcriptsDir, { recursive: true })
 
-  const openai = new OpenAIClient()
+  const geminiApiKey = getEnv('GEMINI_API_KEY')
+  assert(
+    ocrEngine !== 'gemini' || geminiApiKey,
+    'GEMINI_API_KEY is required for OCR_ENGINE=gemini'
+  )
+  const openai =
+    ocrEngine === 'gemini'
+      ? new OpenAIClient({
+          apiKey: geminiApiKey,
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai'
+        })
+      : new OpenAIClient()
 
   const content: ContentChunk[] = (
     await pMap(
@@ -58,7 +81,12 @@ async function main() {
           if (text === undefined) {
             text = (await isBlank(screenshotBuffer))
               ? ''
-              : await transcribe(openai, screenshotBuffer, screenshot)
+              : await transcribe(
+                  openai,
+                  ocrEngine,
+                  screenshotBuffer,
+                  screenshot
+                )
             await saveJson(transcriptPath, { text })
           }
 
@@ -106,6 +134,7 @@ async function main() {
 
 async function transcribe(
   openai: OpenAIClient,
+  ocrEngine: OCREngine,
   image: Buffer,
   screenshot: string
 ): Promise<string> {
@@ -115,9 +144,8 @@ async function transcribe(
 
   for (let retries = 0; retries < maxRetries; ++retries) {
     const res = await openai.createChatCompletion({
-      model,
-      // `temperature` is only accepted when reasoning is turned off
-      reasoning_effort: 'none' as any,
+      ...(ocrEngines[ocrEngine] as any),
+      // OpenAI only accepts `temperature` when reasoning is turned off
       temperature: retries < 2 ? 0 : 0.5,
       messages: [
         {
