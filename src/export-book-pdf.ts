@@ -7,6 +7,7 @@ import path from 'node:path'
 import PDFDocument from 'pdfkit'
 
 import type { BookMetadata, ContentChunk } from './types'
+import { splitChapters } from './chapters'
 import { assert, getEnv } from './utils'
 
 async function main() {
@@ -63,24 +64,13 @@ async function main() {
   renderTitlePage()
 
   let needsNewPage = false
-  let index = 0
 
-  for (let i = 0; i < metadata.toc.length - 1; i++) {
-    const tocItem = metadata.toc[i]!
-    if (tocItem.page === undefined) continue
-
-    const nextTocItem = metadata.toc[i + 1]!
-    const nextIndex = nextTocItem.page
-      ? content.findIndex((c) => c.page >= nextTocItem.page!)
-      : content.length
-    if (nextIndex < index) continue
-
+  for (const { tocItem, chunks } of splitChapters(metadata.toc, content)) {
     if (needsNewPage) {
       doc.addPage()
     }
 
     // Aggregate all of the chunks in this chapter into a single string.
-    const chunks = content.slice(index, nextIndex)
     const text = chunks.map((chunk) => chunk.text).join(' ')
 
     ;(doc as any).outline.addItem(tocItem.label)
@@ -96,7 +86,6 @@ async function main() {
       paragraphGap: 8
     })
 
-    index = nextIndex
     needsNewPage = true
   }
 
