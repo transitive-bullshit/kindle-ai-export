@@ -1,50 +1,146 @@
-/* eslint-disable @typescript-eslint/no-non-null-asserted-optional-chain */
-import type { PageNav, TocItem } from './types'
-import { assert, deromanize } from './utils'
+import type { AmazonRenderLocationMap, TocItem } from './types'
+import { assert } from './utils'
 
-export function parsePageNav(text: string | null): PageNav | undefined {
-  {
-    // Parse normal page locations
-    const match = text?.match(/page\s+(\d+)\s+of\s+(\d+)/i)
-    if (match) {
-      const page = Number.parseInt(match?.[1]!)
-      const total = Number.parseInt(match?.[2]!)
-      if (Number.isNaN(page) || Number.isNaN(total)) {
-        return undefined
+export function readNavigation(raw: AmazonRenderLocationMap) {
+  const locations = Array.isArray(raw.locations) ? raw.locations : []
+  const units = Array.isArray(raw.navigationUnit) ? raw.navigationUnit : []
+  const navigationUnit = units.flatMap((unit) => {
+    const page = Number(unit?.label ?? unit?.page)
+    return unit &&
+      Number.isInteger(page) &&
+      page > 0 &&
+      Number.isFinite(unit.startPosition)
+      ? [{ ...unit, page }]
+      : []
+  })
+  if (navigationUnit.length)
+    return { mode: 'page', map: { ...raw, locations, navigationUnit } }
+  if (
+    locations.length &&
+    locations.every(
+      (n, i) => Number.isFinite(n) && n >= 0 && (!i || n >= locations[i - 1]!)
+    )
+  ) {
+    return {
+      mode: 'location',
+      map: {
+        ...raw,
+        locations,
+        navigationUnit: locations.map((startPosition, i) => ({
+          startPosition,
+          page: i + 1,
+          label: String(i + 1)
+        }))
       }
-
-      return { page, total }
     }
   }
+}
 
-  {
-    // Parse locations which are not part of the main book pages
-    // (toc, copyright, title, etc)
-    const match = text?.match(/location\s+(\d+)\s+of\s+(\d+)/i)
-    if (match) {
-      const location = Number.parseInt(match?.[1]!)
-      const total = Number.parseInt(match?.[2]!)
-      if (Number.isNaN(location) || Number.isNaN(total)) {
-        return undefined
-      }
-
-      return { location, total }
-    }
+export function footerPage(
+  labels: string[],
+  map?: AmazonRenderLocationMap,
+  locationMode = false,
+  printedMap?: AmazonRenderLocationMap
+) {
+  const pages = new Set<number>()
+  const locations = new Set<number>()
+  const total = map?.navigationUnit.at(-1)?.page
+  const text = labels.map((label) =>
+    label
+      .normalize('NFKC')
+      .replaceAll(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+      .replaceAll(/(\d),(?=\d{3}\b)/g, '$1')
+  )
+  for (const label of text) {
+    for (const match of label.matchAll(/\b(?:page|pg\.?)\s*:?\s*(\d+)\b/gi))
+      pages.add(Number(match[1]))
+    for (const match of label.matchAll(
+      /\b(?:location|loc\.?)\s*:?\s*(\d+)\b/gi
+    ))
+      locations.add(Number(match[1]))
   }
-
-  {
-    // Parse locations which use roman numerals
-    const match = text?.match(/page\s+([cdilmvx]+)\s+of\s+(\d+)/i)
-    if (match) {
-      const location = deromanize(match?.[1]!)
-      const total = Number.parseInt(match?.[2]!)
-      if (Number.isNaN(location) || Number.isNaN(total)) {
-        return undefined
+  if (locationMode) {
+    // A location footer on the cover may become a printed page in the text.
+    // Keep the checkpoint unit fixed and map the label to its page start.
+    if (!locations.size && pages.size === 1 && printedMap && map) {
+      const pageNumber = [...pages][0]!
+      const unit = printedMap.navigationUnit.find((u) => u.page === pageNumber)
+      if (!unit || !map.locations.length) return
+      let lo = 0,
+        hi = map.locations.length
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2)
+        if (map.locations[mid]! <= unit.startPosition) lo = mid + 1
+        else hi = mid
       }
-
-      return { location, total }
+      return Math.max(1, lo)
     }
+    const loc = [...locations][0]
+    return locations.size === 1 &&
+      loc !== undefined &&
+      loc > 0 &&
+      total !== undefined &&
+      loc <= total
+      ? loc
+      : undefined
   }
+  if (pages.size) {
+    const n = [...pages][0]!
+    return pages.size === 1 && n > 0 && (!total || n <= total) ? n : undefined
+  }
+  if (!map) return
+  if (!locations.size) {
+    for (const label of text) {
+      const pair = label.match(/^\s*(\d+)\s*(?:\/|of)\s*(\d+)\s*$/i)
+      if (
+        pair &&
+        Number(pair[2]) === total &&
+        Number(pair[1]) > 0 &&
+        Number(pair[1]) <= total
+      )
+        pages.add(Number(pair[1]))
+    }
+    return pages.size === 1 ? [...pages][0] : undefined
+  }
+  if (
+    locations.size !== 1 ||
+    text.some((s) => /\bpage\s+[ivxlcdm]+\b/i.test(s))
+  )
+    return
+  // Kindle locations are one-based. Never treat a location number as a page.
+  const loc = [...locations][0]!
+  const pos = map.locations?.[loc - 1]
+  if (!Number.isFinite(pos) || pos === undefined) return
+  const next = map.locations[loc]
+  const unit = map.navigationUnit.findLast((u) => u.startPosition <= pos)
+  if (
+    !unit ||
+    (next !== undefined &&
+      map.navigationUnit.some(
+        (u) => u.startPosition > pos && u.startPosition < next
+      ))
+  )
+    return
+  return unit.page
+}
+
+/** The printed page containing a location, or the first one if it's earlier. */
+export function printedPageAt(
+  location: number,
+  map: AmazonRenderLocationMap,
+  printedMap: AmazonRenderLocationMap
+): number {
+  const position = map.locations[location - 1] ?? 0
+  const units = printedMap.navigationUnit
+  return (units.findLast((u) => u.startPosition <= position) ?? units[0]!).page
+}
+
+/** The footer's position in the unnumbered pages, such as `page vii`. */
+export function frontMatterLabel(labels: string[]): string | undefined {
+  return labels
+    .join(' ')
+    .match(/\b(?:page\s+[ivxlcdm]+|location\s+\d+)\b/i)?.[0]
+    .toLowerCase()
 }
 
 export function parseTocItems(

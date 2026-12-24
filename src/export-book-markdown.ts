@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import type { BookMetadata, ContentChunk } from './types'
+import { splitChapters } from './chapters'
 import { assert, getEnv, readJsonFile } from './utils'
 
 async function main() {
@@ -25,19 +26,7 @@ async function main() {
   const title = metadata.meta.title
   const authors = metadata.meta.authorList
 
-  let lastTocItemIndex = 0
-  for (let i = 0, index = 0; i < metadata.toc.length - 1; i++) {
-    const tocItem = metadata.toc[i]!
-    if (tocItem.page === undefined) continue
-
-    const nextTocItem = metadata.toc[i + 1]!
-    const nextIndex = nextTocItem.page
-      ? content.findIndex((c) => c.page >= nextTocItem.page!)
-      : content.length
-    if (nextIndex < index) continue
-
-    lastTocItemIndex = i
-  }
+  const chapters = splitChapters(metadata.toc, content)
 
   let output = `# ${title}
 
@@ -47,30 +36,16 @@ async function main() {
 
 ## Table of Contents
 
-${metadata.toc
-  .filter(
-    (tocItem, index) => tocItem.page !== undefined && index <= lastTocItemIndex
-  )
+${chapters
   .map(
-    (tocItem) =>
+    ({ tocItem }) =>
       `${'  '.repeat(tocItem.depth)}- [${tocItem.label}](#${tocItem.label.toLowerCase().replaceAll(/[^\da-z]+/g, '-')})`
   )
   .join('\n')}
 
 ---`
 
-  for (let i = 0, index = 0; i < metadata.toc.length - 1; i++) {
-    const tocItem = metadata.toc[i]!
-    if (tocItem.page === undefined) continue
-
-    const nextTocItem = metadata.toc[i + 1]!
-    const nextIndex = nextTocItem.page
-      ? content.findIndex((c) => c.page >= nextTocItem.page!)
-      : content.length
-    if (nextIndex < index) continue
-
-    const chunks = content.slice(index, nextIndex)
-
+  for (const { tocItem, chunks } of chapters) {
     const text = chunks
       .map((chunk) => chunk.text)
       .join(' ')
@@ -81,8 +56,6 @@ ${metadata.toc
 ${'#'.repeat(tocItem.depth + 2)} ${tocItem.label}
 
 ${text}`
-
-    index = nextIndex
   }
 
   await fs.writeFile(path.join(outDir, 'book.md'), output)

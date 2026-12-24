@@ -34,12 +34,6 @@ export interface ContentChunk {
   screenshot: string
 }
 
-export interface PageNav {
-  page?: number
-  location?: number
-  total: number
-}
-
 export type TocItem = {
   label: string
   positionId: number

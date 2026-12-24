@@ -1,9 +1,9 @@
 import 'dotenv/config'
 
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import ffmpeg from 'fluent-ffmpeg'
 import ky from 'ky'
 import ID3 from 'node-id3'
 import { OpenAIClient, type SpeechParams } from 'openai-fetch'
@@ -11,14 +11,8 @@ import pMap from 'p-map'
 import { UnrealSpeechClient } from 'unrealspeech-api'
 
 import type { BookMetadata, ContentChunk } from './types'
-import {
-  assert,
-  ffmpegOnProgress,
-  fileExists,
-  getEnv,
-  hashObject,
-  readJsonFile
-} from './utils'
+import { splitChapters, splitText } from './chapters'
+import { assert, fileExists, getEnv, hashObject, readJsonFile } from './utils'
 
 type TTSEngine = 'openai' | 'unrealspeech'
 
@@ -39,20 +33,7 @@ async function main() {
   const rawContent = await readJsonFile<ContentChunk[]>(
     path.join(outDir, 'content.json')
   )
-  const content = rawContent
-    .filter((c) => !isPreview || c.page === 1)
-    .concat(
-      isPreview
-        ? [
-            {
-              index: 2,
-              page: 2,
-              text: '\n\nEnd of preview',
-              screenshot: ''
-            }
-          ]
-        : []
-    )
+  const content = rawContent.filter((c) => !isPreview || c.page === 1)
   assert(content.length, 'no book content found')
 
   const metadata = await readJsonFile<BookMetadata>(
@@ -62,11 +43,12 @@ async function main() {
   assert(metadata.toc?.length, 'invalid book metadata: missing toc')
 
   // TTS engine configuration
-  const ttsEngine = (getEnv('TTS_ENGINE') as TTSEngine) ?? 'openai'
+  const ttsEngine = (getEnv('TTS_ENGINE') as TTSEngine) ?? 'unrealspeech'
   assert(
     ttsEngine === 'openai' || ttsEngine === 'unrealspeech',
     `Invalid TTS engine "${ttsEngine}"`
   )
+  // NOTE: OpenAI is shutting its speech models down on January 6, 2027.
   const openaiEngineParams: Omit<SpeechParams, 'input'> = {
     model: 'tts-1-hd',
     voice: (getEnv('OPENAI_TTS_VOICE') as any) ?? 'alloy',
@@ -112,32 +94,15 @@ async function main() {
 
   batches.push({
     title,
-    text: `Audiobook Preview of ${title}
+    text: `${isPreview ? 'Audiobook Preview of ' : ''}${title}
 
 By ${authors.join(', ')}`
   })
 
-  // let lastTocItemIndex = 0
-  for (let i = 0, index = 0; i < metadata.toc.length - 1; i++) {
-    const tocItem = metadata.toc[i]!
-    if (tocItem.page === undefined) continue
-
-    const nextTocItem = metadata.toc[i + 1]!
-    let nextIndex = nextTocItem.page
-      ? content.findIndex(
-          (c, j) =>
-            c.page >= nextTocItem.page! ||
-            (isPreview && j === content.length - 1)
-        )
-      : content.length
-    if (nextIndex < index || (isPreview && nextIndex === index)) continue
-    if (isPreview) {
-      nextIndex = content.length
-    }
-    // lastTocItemIndex = i
+  for (const { tocItem, chunks } of splitChapters(metadata.toc, content)) {
+    if (isPreview && !chunks.length) continue
 
     // Aggregate the text
-    const chunks = content.slice(index, nextIndex)
     const text = chunks
       .map((chunk) => chunk.text)
       .join(' ')
@@ -146,18 +111,14 @@ By ${authors.join(', ')}`
     // Split the text in this chapter into paragraphs.
     const t = `${tocItem.label}
 
-${text}`.split('\n\n')
+${text}`
+      .split('\n\n')
+      .flatMap((paragraph) => splitText(paragraph, maxCharactersPerAudioBatch))
 
     // Combine successive paragraphs if they can fit with a single audio batch.
     let j = 0
     do {
       const chunk = t[j]!
-
-      if (chunk.length > maxCharactersPerAudioBatch) {
-        throw new Error(
-          `TODO: handle large paragraphs ${chunk.length} characters: ${chunk}`
-        )
-      }
 
       if (j < t.length - 1) {
         const nextChunk = t[j + 1]!
@@ -179,8 +140,10 @@ ${text}`.split('\n\n')
         text: element!
       })
     }
+  }
 
-    index = nextIndex
+  if (isPreview) {
+    batches.push({ text: 'End of preview' })
   }
 
   console.log()
@@ -228,79 +191,43 @@ ${text}`.split('\n\n')
     { concurrency: 32 }
   )
 
-  const audioParts = await pMap(
-    audioChunks,
-    async (audioChunk) => {
-      const probeData = await ffmpegProbe(audioChunk.audioFilePath)
-
-      const duration =
-        probeData.format.duration ??
-        (probeData.streams[0]?.duration as unknown as number)
-      assert(
-        duration !== undefined && !Number.isNaN(duration),
-        `Failed to determine audio duration for file: ${audioChunk.audioFilePath}`
-      )
-
-      return {
-        ...audioChunk,
-        duration
-      }
-    },
-    { concurrency: 32 }
-  )
-
   const audioConcatInputFilePath = path.join(ttsOutDir, 'files.txt')
-  const audioConcatInput = audioParts
+  const audioConcatInput = audioChunks
     .map((a) => `file ${path.basename(a.audioFilePath)}`)
     .join('\n')
   await fs.writeFile(audioConcatInputFilePath, audioConcatInput)
   const audiobookOutputFilePath = path.join(ttsOutDir, 'audiobook.mp3')
 
-  const expectedDurationMs =
-    audioParts.reduce((duration, a) => duration + a.duration, 0) * 1000
-
   console.log(
-    `\nUsing ffmpeg to concat audiobook from ${audioParts.length} files...`
+    `\nUsing ffmpeg to concat audiobook from ${audioChunks.length} files...`
   )
 
-  // Use ffmpeg to concatenate the audio files into a single audiobook file.
-  await new Promise<void>((resolve, reject) => {
-    ffmpeg(audioConcatInputFilePath)
-      .inputOptions(['-f', 'concat'])
-      .withOptions([
-        // metadata (mp3 tags)
-        '-metadata',
-        `title="${isPreview ? 'Preview of ' : ''}${title}"`
-        // TODO: fluent-ffmpeg is choking on this metadata tag for some reason
-        // '-metadata',
-        // `artist="${authors.join('/')}"`,
-        // '-metadata',
-        // `encoded_by="https://github.com/transitive-bullshit/kindle-ai-export"`
-      ])
-      .outputOptions([
-        // misc
-        '-hide_banner',
-        '-map_metadata',
-        '-1',
-        '-map_chapters',
-        '-1',
-
-        // audio
-        '-c',
-        'copy'
-      ])
-      .output(audiobookOutputFilePath)
-      .on('start', (cmd) => console.log({ cmd }))
-      .on(
-        'progress',
-        ffmpegOnProgress((progress) => {
-          console.log(`Processing audio: ${Math.floor(progress * 100)}%`)
-        }, expectedDurationMs)
-      )
-      .on('end', () => resolve())
-      .on('error', (err) => reject(err))
-      .run()
-  })
+  // Re-encode as 64 kbps mono, which is plenty for speech and much smaller
+  // than the TTS providers' output.
+  execFileSync(
+    'ffmpeg',
+    [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-stats',
+      '-f',
+      'concat',
+      '-i',
+      audioConcatInputFilePath,
+      '-map_metadata',
+      '-1',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '64k',
+      '-ac',
+      '1',
+      audiobookOutputFilePath
+    ],
+    { stdio: 'inherit' }
+  )
 
   try {
     // Add ID3 metadata to the MP3 audiobook file.
@@ -312,53 +239,6 @@ ${text}`.split('\n\n')
           encodedBy: 'https://github.com/transitive-bullshit/kindle-ai-export',
           commercialUrl: [`https://www.amazon.com/dp/${asin}`]
           // image: 'https://m.media-amazon.com/images/I/41sMaof0iQL.jpg', // TODO
-          // TODO: these tags don't seem to be working properly in the node-id3 library
-          // chapter: metadata.toc
-          //   .map((tocItem, index) => {
-          //     if (tocItem.page === undefined) return undefined
-          //     if (index > lastTocItemIndex) return undefined
-
-          //     const nextTocItem = metadata.toc[index + 1]
-          //     const audioPartIndexTocItem = audioParts.findIndex(
-          //       (a) => a.title === tocItem.title
-          //     )
-          //     const audioPartIndexNextTocItem = nextTocItem
-          //       ? audioParts.findIndex((a) => a.title === nextTocItem.title)
-          //       : audioParts.length
-          //     const startTimeMs = Math.floor(
-          //       1000 *
-          //         audioParts
-          //           .slice(0, audioPartIndexTocItem)
-          //           .reduce((duration, a) => duration + a.duration, 0)
-          //     )
-          //     const endTimeMs = Math.ceil(
-          //       1000 *
-          //         audioParts
-          //           .slice(0, audioPartIndexNextTocItem)
-          //           .reduce((duration, a) => duration + a.duration, 0)
-          //     )
-          //     console.log(index, tocItem.title, { startTimeMs, endTimeMs })
-          //     return {
-          //       elementID: tocItem.title,
-          //       startTimeMs,
-          //       endTimeMs
-          //     }
-          //   })
-          //   .filter(Boolean),
-          // tableOfContents: [
-          //   {
-          //     elementID: 'TOC',
-          //     isOrdered: true,
-          //     elements: metadata.toc
-          //       .map((tocItem, index) => {
-          //         if (tocItem.page === undefined) return undefined
-          //         if (index > lastTocItemIndex) return undefined
-
-          //         return tocItem.title
-          //       })
-          //       .filter(Boolean)
-          //   }
-          // ]
         },
         audiobookOutputFilePath
       )
@@ -376,15 +256,6 @@ ${text}`.split('\n\n')
   }
 
   console.log(`\nGenerated audiobook: ${audiobookOutputFilePath}`)
-}
-
-async function ffmpegProbe(filePath: string) {
-  return new Promise<ffmpeg.FfprobeData>((resolve, reject) => {
-    ffmpeg.ffprobe(filePath, (err, data) => {
-      if (err) return reject(err)
-      resolve(data)
-    })
-  })
 }
 
 await main()
